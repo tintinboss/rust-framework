@@ -13,7 +13,7 @@ mod upload;
 pub mod web;
 
 use self::disk::{Backend, Store};
-pub use self::disk::{ByteStream, Contents, Disk, EntryStream, Metadata, ReadFile};
+pub use self::disk::{ByteStream, Contents, Disk, EntryStream, Metadata, PutOptions, ReadFile};
 pub use self::error::{InvalidPath, NotFound, TooLarge};
 use self::local::{Fake, Local};
 pub use self::testing::{FakeDisk, fake};

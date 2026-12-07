@@ -384,6 +384,27 @@ let avatar = client::get("https://example.com/avatars/taylor.png")
 storage::put("avatars/1.png", avatar.bytes()).await?;
 ```
 
+<a name="per-file-metadata"></a>
+### Content types and cache control
+
+`put` guesses a file's `Content-Type` from its extension and sets no cache metadata. When the type or the cache policy matters — a hashed build asset that will never change, a file whose name says nothing — use `put_with` and `PutOptions`:
+
+```rust
+use laravel::storage::{self, PutOptions};
+
+storage::disk("s3")?
+    .put_with(
+        "assets/entry.7f3a.css",
+        "h1{color:red}",
+        PutOptions::default()
+            .content_type("text/css; charset=UTF-8")
+            .cache_control("public, max-age=31536000, immutable"),
+    )
+    .await?;
+```
+
+On an S3 or Laravel Cloud disk the options become the object's `Content-Type` and `Cache-Control` metadata, which is what a file served straight from the bucket or a CDN in front of it needs. A local disk ignores them, as Laravel's local driver does: the file's type stays the one its extension implies, and the web server sets its own cache policy.
+
 <a name="streaming-large-files"></a>
 ### Streaming large files
 

@@ -25,6 +25,54 @@ pub struct Metadata {
     pub last_modified: Option<SystemTime>,
 }
 
+/// Per-file options for a write, such as what the file's `Content-Type` is and how long a cache
+/// may keep it.
+///
+/// On an S3 or Laravel Cloud disk they become the object's `Content-Type` and `Cache-Control`
+/// metadata, which is what PHP's `['ContentType' => …, 'CacheControl' => …]` does on those disks.
+/// A local disk ignores them, as Laravel's own local driver does: the file's type stays the one
+/// its extension implies, and the web server sets its own cache policy.
+///
+/// ```no_run
+/// # async fn example() -> laravel::Result<()> {
+/// use laravel::storage::PutOptions;
+///
+/// let options = PutOptions::default()
+///     .content_type("text/css; charset=UTF-8")
+///     .cache_control("public, max-age=31536000, immutable");
+/// # let _ = options;
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct PutOptions {
+    /// The file's MIME type. `None` guesses it from the path's extension, as an unoptioned write
+    /// does.
+    pub content_type: Option<String>,
+    /// The file's `Cache-Control` value. `None` sets no cache metadata.
+    pub cache_control: Option<String>,
+}
+
+impl PutOptions {
+    /// Options that change nothing, which [`Disk::put`] uses.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the file's MIME type.
+    #[must_use]
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// Sets the file's `Cache-Control` value.
+    #[must_use]
+    pub fn cache_control(mut self, cache_control: impl Into<String>) -> Self {
+        self.cache_control = Some(cache_control.into());
+        self
+    }
+}
+
 /// An open file, which [`Disk::read_stream`] returns. Its metadata describes the same file that
 /// the stream reads, even when another writer replaces the file while it is being read.
 #[non_exhaustive]
@@ -220,6 +268,9 @@ impl Disk {
 
     /// Writes `contents` to `path`, replacing any file there.
     ///
+    /// This is [`put_with`](Self::put_with) with no options: the MIME type is guessed from the
+    /// path's extension, and no cache metadata is set.
+    ///
     /// # Errors
     ///
     /// Fails with [`InvalidPath`](super::InvalidPath) for an invalid path, or when the disk can't
@@ -230,11 +281,51 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn put(&self, path: &str, contents: impl Contents) -> impl Future<Output = Result<()>> + Send {
+        self.put_with(path, contents, PutOptions::default())
+    }
+
+    /// Writes `contents` to `path`, replacing any file there, with per-file options.
+    ///
+    /// An S3 or Laravel Cloud disk stores `content_type` and `cache_control` as the object's
+    /// metadata, so a file served straight from the bucket has the type and cache policy its
+    /// writer intended. A local disk ignores them, as Laravel's local driver does.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::storage::PutOptions;
+    ///
+    /// let disk = laravel::storage::disk("s3")?;
+    /// disk.put_with(
+    ///     "assets/entry.7f3a.css",
+    ///     "h1{color:red}",
+    ///     PutOptions::default()
+    ///         .content_type("text/css; charset=UTF-8")
+    ///         .cache_control("public, max-age=31536000, immutable"),
+    /// )
+    /// .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`](super::InvalidPath) for an invalid path, or when the disk can't
+    /// be written.
+    ///
+    /// # Panics
+    ///
+    /// On a local disk, panics outside an application context.
+    #[track_caller]
+    pub fn put_with(
+        &self,
+        path: &str,
+        contents: impl Contents,
+        options: PutOptions,
+    ) -> impl Future<Output = Result<()>> + Send {
         let contents = contents.into_bytes();
 
         crate::error::returned_here(async move {
-            self.write_boxed(path, Box::pin(futures_util::stream::once(async { Ok(contents) })))
-                .await
+            let path = normalize(path, false)?;
+            self.write_store().put_with(&path, contents, &options).await
         })
     }
 
@@ -865,6 +956,21 @@ impl Store {
 
     async fn write(&self, path: &str, stream: ByteStream) -> Result<()> {
         on_driver!(self, driver => driver.write(path, stream).await).map_err(|error| self.failed("write", path, error))
+    }
+
+    /// Writes contents that are already in memory, passing the per-file options to the drivers that
+    /// store them as metadata. A local disk ignores the options, as Laravel's local driver does.
+    async fn put_with(&self, path: &str, body: Bytes, options: &PutOptions) -> Result<()> {
+        match self {
+            Self::Local(local) => {
+                let stream: ByteStream = Box::pin(futures_util::stream::once(async { Ok(body) }));
+                local.write(path, stream).await
+            }
+            #[cfg(feature = "s3")]
+            Self::S3(s3) => s3.put_with(path, body, options).await,
+            Self::LaravelCloud(cloud) => cloud.put_with(path, body, options).await,
+        }
+        .map_err(|error| self.failed("write", path, error))
     }
 
     async fn metadata(&self, path: &str) -> Result<Metadata> {

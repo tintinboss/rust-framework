@@ -3,6 +3,7 @@
 //! so the driver needs neither the AWS SDK nor a Cargo feature.
 
 use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response};
+use super::disk::PutOptions;
 use super::{Metadata, error};
 use crate::Result;
 use crate::config::filesystems::LaravelCloudDisk;
@@ -172,6 +173,21 @@ impl LaravelCloud {
         format!("{}/{}/s3/aws4_request", &date[..8], self.config.region)
     }
 
+    /// Writes an object with the per-file metadata a caller gave, `Content-Type` and
+    /// `Cache-Control`. Without a content type the object's is guessed from its key, as an
+    /// unoptioned write does.
+    pub async fn put_with(&self, key: &str, body: Bytes, options: &PutOptions) -> Result<()> {
+        let mut headers = content_type(key);
+        if let Some(value) = &options.content_type {
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(value).map_err(backend)?);
+        }
+        if let Some(value) = &options.cache_control {
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_str(value).map_err(backend)?);
+        }
+        self.send(Method::PUT, key, &[], headers, body).await?;
+        Ok(())
+    }
+
     pub fn public_url(&self) -> Option<String> {
         self.config.public_url.clone()
     }
@@ -281,8 +297,7 @@ impl Bucket for LaravelCloud {
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<()> {
-        self.send(Method::PUT, key, &[], content_type(key), body).await?;
-        Ok(())
+        self.put_with(key, body, &PutOptions::default()).await
     }
 
     async fn delete(&self, key: &str) -> Result<()> {

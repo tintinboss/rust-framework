@@ -87,6 +87,36 @@ async fn local_files_metadata_json_limits_and_directories(_app: laravel::Applica
 }
 
 #[laravel::test(app = crate::storage::application)]
+async fn local_puts_ignore_per_file_options_and_write_identical_bytes(_app: laravel::Application) {
+    use laravel::storage::PutOptions;
+
+    let (root, manager) = fixture();
+    let disk = manager.disk("primary").unwrap();
+    disk.put("plain.css", "h1{color:red}").await.unwrap();
+    disk.put_with(
+        "styled.txt",
+        "h1{color:red}",
+        PutOptions::default()
+            .content_type("text/css; charset=UTF-8")
+            .cache_control("public, max-age=31536000, immutable"),
+    )
+    .await
+    .unwrap();
+
+    // Local disk: the options change nothing, so the files are byte-identical and the type stays
+    // the one the name implies, as Laravel's local driver does.
+    assert_eq!(
+        std::fs::read(root.path().join("primary/plain.css")).unwrap(),
+        std::fs::read(root.path().join("primary/styled.txt")).unwrap()
+    );
+    assert_eq!(disk.get("styled.txt").await.unwrap(), "h1{color:red}");
+    assert_eq!(
+        disk.mime_type("styled.txt").await.unwrap().as_deref(),
+        Some("text/plain")
+    );
+}
+
+#[laravel::test(app = crate::storage::application)]
 async fn opened_stream_keeps_original_file_and_its_metadata(_app: laravel::Application) {
     let (_root, manager) = fixture();
     let disk = manager.disk("primary").unwrap();
@@ -722,6 +752,8 @@ mod bucket_protocol {
     struct Recording {
         requests: Vec<(Method, String, Bytes)>,
         ranges: Vec<(String, String)>,
+        /// The object path and headers of each `PUT`, for the per-file metadata tests.
+        puts: Vec<(String, http::HeaderMap)>,
     }
 
     struct Server {
@@ -765,11 +797,15 @@ mod bucket_protocol {
         let uri = request.uri().to_string();
         let path = request.uri().path().to_owned();
         let query = request.uri().query().unwrap_or_default().to_owned();
+        let headers = request.headers().clone();
         let range = request.headers().get(header::RANGE).cloned();
         let condition = request.headers().get(header::IF_MATCH).cloned();
         let body = to_bytes(request.into_body(), 10 * 1024 * 1024).await.unwrap();
         let mut recording = recording.lock().unwrap();
         recording.requests.push((method.clone(), uri, body));
+        if method == Method::PUT {
+            recording.puts.push((path.clone(), headers));
+        }
         let xml = if method == Method::HEAD {
             return Response::builder()
                 .header(header::CONTENT_LENGTH, "7")
@@ -869,6 +905,52 @@ mod bucket_protocol {
                 .find(|(method, uri, _)| *method == Method::PUT && uri.split('?').next() == Some("/target/file"))
                 .unwrap();
             assert_eq!(contents, "payload");
+        }
+    }
+
+    #[laravel::test(app = crate::storage::application)]
+    async fn bucket_puts_carry_per_file_content_type_and_cache_control(_app: laravel::Application) {
+        use laravel::storage::PutOptions;
+
+        for &driver in DRIVERS {
+            let (_root, manager) = fixture();
+            let server = Server::start().await;
+            let disk = server.disk(&manager, driver, "source");
+
+            disk.put_with(
+                "assets/entry.7f3a",
+                "h1{color:red}",
+                PutOptions::default()
+                    .content_type("text/css; charset=UTF-8")
+                    .cache_control("public, max-age=31536000, immutable"),
+            )
+            .await
+            .unwrap();
+            disk.put("theme/app.css", "h1{color:red}").await.unwrap();
+
+            let recording = server.recording.lock().unwrap();
+            let explicit = recording
+                .puts
+                .iter()
+                .find(|(path, _)| path == "/source/assets/entry.7f3a")
+                .expect("the explicit put reached the bucket");
+            assert_eq!(
+                explicit.1[header::CONTENT_TYPE].to_str().unwrap(),
+                "text/css; charset=UTF-8"
+            );
+            assert_eq!(
+                explicit.1[header::CACHE_CONTROL].to_str().unwrap(),
+                "public, max-age=31536000, immutable"
+            );
+
+            // Without options the type is still guessed from the key, and no cache metadata is set.
+            let guessed = recording
+                .puts
+                .iter()
+                .find(|(path, _)| path == "/source/theme/app.css")
+                .expect("the unoptioned put reached the bucket");
+            assert_eq!(guessed.1[header::CONTENT_TYPE].to_str().unwrap(), "text/css");
+            assert!(!guessed.1.contains_key(header::CACHE_CONTROL));
         }
     }
 

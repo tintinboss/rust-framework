@@ -1,4 +1,5 @@
 use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response};
+use super::disk::PutOptions;
 use super::{Metadata, error};
 use crate::Result;
 use crate::config::filesystems::S3Disk;
@@ -111,6 +112,24 @@ impl S3 {
                 Client::from_conf(config.build())
             })
             .await
+    }
+
+    /// Writes an object with the per-file metadata a caller gave, `Content-Type` and
+    /// `Cache-Control`. Without a content type the object's is guessed from its key, as an
+    /// unoptioned write does.
+    pub async fn put_with(&self, path: &str, body: Bytes, options: &PutOptions) -> Result<()> {
+        self.client()
+            .await
+            .put_object()
+            .bucket(&self.config.bucket)
+            .key(self.key(path))
+            .set_content_type(options.content_type.clone().or_else(|| content_type(path)))
+            .set_cache_control(options.cache_control.clone())
+            .body(AwsStream::from(body))
+            .send()
+            .await
+            .map_err(backend)?;
+        Ok(())
     }
 
     pub async fn copy_from(&self, source: &Self, path: &str, destination: &str) -> Result<bool> {
@@ -240,17 +259,7 @@ impl Bucket for S3 {
     }
 
     async fn put(&self, path: &str, body: Bytes) -> Result<()> {
-        self.client()
-            .await
-            .put_object()
-            .bucket(&self.config.bucket)
-            .key(self.key(path))
-            .set_content_type(content_type(path))
-            .body(AwsStream::from(body))
-            .send()
-            .await
-            .map_err(backend)?;
-        Ok(())
+        self.put_with(path, body, &PutOptions::default()).await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
