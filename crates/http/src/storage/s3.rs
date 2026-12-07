@@ -52,6 +52,38 @@ impl S3 {
         Ok(url.to_string().trim_end_matches('/').to_owned())
     }
 
+    /// The object key a disk-relative path has in the bucket: the path itself when the disk has no
+    /// root, `root/path` when it has one — Laravel's `root` on an `s3` disk.
+    fn key(&self, path: &str) -> String {
+        let root = self.config.root.trim_matches('/');
+        let path = path.trim_start_matches('/');
+        if root.is_empty() {
+            path.to_owned()
+        } else if path.is_empty() {
+            root.to_owned()
+        } else {
+            format!("{root}/{path}")
+        }
+    }
+
+    /// The disk-relative path behind an object key, the inverse of [`key`](Self::key), so a listing
+    /// answers the paths the caller asked about rather than the root's.
+    fn path(&self, key: &str) -> String {
+        let root = self.config.root.trim_matches('/');
+        if root.is_empty() {
+            return key.to_owned();
+        }
+        match key.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) {
+            Some(rest) => rest.to_owned(),
+            None => key.to_owned(),
+        }
+    }
+
+    /// The disk's root, trimmed of the slashes a configuration entry may carry.
+    pub(crate) fn root(&self) -> &str {
+        self.config.root.trim_matches('/')
+    }
+
     async fn client(&self) -> &Client {
         self.client
             .get_or_init(|| async {
@@ -88,7 +120,8 @@ impl S3 {
         if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
             return Ok(false);
         }
-        let key = path
+        let key = source
+            .key(path)
             .split('/')
             .map(crate::routing::url::encode_segment)
             .collect::<Vec<_>>()
@@ -98,7 +131,7 @@ impl S3 {
             .await
             .copy_object()
             .bucket(&self.config.bucket)
-            .key(destination)
+            .key(self.key(destination))
             .copy_source(format!("{}/{key}", source.config.bucket))
             .send()
             .await;
@@ -124,11 +157,12 @@ impl S3 {
             .map_err(|_| error::unsupported("S3 can't sign a URL whose expiration has passed"))?;
         let config = aws_sdk_s3::presigning::PresigningConfig::expires_in(duration).map_err(backend)?;
         let client = self.client().await;
+        let key = self.key(path);
         let request = if upload {
             client
                 .put_object()
                 .bucket(&self.config.bucket)
-                .key(path)
+                .key(&key)
                 .presigned(config)
                 .await
                 .map_err(backend)?
@@ -136,7 +170,7 @@ impl S3 {
             client
                 .get_object()
                 .bucket(&self.config.bucket)
-                .key(path)
+                .key(&key)
                 .presigned(config)
                 .await
                 .map_err(backend)?
@@ -157,18 +191,19 @@ impl S3 {
 }
 
 impl Bucket for S3 {
-    async fn head(&self, key: &str) -> Result<Head> {
+    async fn head(&self, path: &str) -> Result<Head> {
+        let key = self.key(path);
         let output = self
             .client()
             .await
             .head_object()
             .bucket(&self.config.bucket)
-            .key(key)
+            .key(&key)
             .send()
             .await
             .map_err(|e| {
                 if e.as_service_error().is_some_and(|e| e.is_not_found()) {
-                    error::not_found(key)
+                    error::not_found(path)
                 } else {
                     backend(e)
                 }
@@ -179,14 +214,15 @@ impl Bucket for S3 {
         })
     }
 
-    async fn get(&self, key: &str, range: Option<&Range>) -> Result<Object> {
-        let mut request = self.client().await.get_object().bucket(&self.config.bucket).key(key);
+    async fn get(&self, path: &str, range: Option<&Range>) -> Result<Object> {
+        let key = self.key(path);
+        let mut request = self.client().await.get_object().bucket(&self.config.bucket).key(&key);
         if let Some(range) = range {
             request = request.range(range.header()).if_match(&range.etag);
         }
         let output = request.send().await.map_err(|e| {
             if e.as_service_error().is_some_and(|e| e.is_no_such_key()) {
-                error::not_found(key)
+                error::not_found(path)
             } else {
                 backend(e)
             }
@@ -203,13 +239,13 @@ impl Bucket for S3 {
         })
     }
 
-    async fn put(&self, key: &str, body: Bytes) -> Result<()> {
+    async fn put(&self, path: &str, body: Bytes) -> Result<()> {
         self.client()
             .await
             .put_object()
             .bucket(&self.config.bucket)
-            .key(key)
-            .set_content_type(content_type(key))
+            .key(self.key(path))
+            .set_content_type(content_type(path))
             .body(AwsStream::from(body))
             .send()
             .await
@@ -217,12 +253,12 @@ impl Bucket for S3 {
         Ok(())
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, path: &str) -> Result<()> {
         self.client()
             .await
             .delete_object()
             .bucket(&self.config.bucket)
-            .key(key)
+            .key(self.key(path))
             .send()
             .await
             .map_err(backend)?;
@@ -235,7 +271,7 @@ impl Bucket for S3 {
             .await
             .list_objects_v2()
             .bucket(&self.config.bucket)
-            .prefix(prefix)
+            .prefix(self.key(prefix))
             .set_continuation_token(token.map(str::to_owned))
             .max_keys(i32::from(max_keys));
         if delimiter {
@@ -247,26 +283,27 @@ impl Bucket for S3 {
                 .contents()
                 .iter()
                 .filter_map(|object| object.key())
-                .map(str::to_owned)
+                .map(|key| self.path(key))
                 .collect(),
             prefixes: page
                 .common_prefixes()
                 .iter()
                 .filter_map(|prefix| prefix.prefix())
-                .map(str::to_owned)
+                .map(|prefix| self.path(prefix))
                 .collect(),
             token: page.next_continuation_token().map(str::to_owned),
         })
     }
 
-    async fn start_upload(&self, key: &str) -> Result<String> {
+    async fn start_upload(&self, path: &str) -> Result<String> {
+        let key = self.key(path);
         let output = self
             .client()
             .await
             .create_multipart_upload()
             .bucket(&self.config.bucket)
-            .key(key)
-            .set_content_type(content_type(key))
+            .key(&key)
+            .set_content_type(content_type(path))
             .send()
             .await
             .map_err(backend)?;
@@ -276,13 +313,14 @@ impl Bucket for S3 {
             .ok_or_else(|| invalid_response("didn't return a multipart upload ID"))
     }
 
-    async fn upload_part(&self, key: &str, id: &str, number: usize, body: Bytes) -> Result<String> {
+    async fn upload_part(&self, path: &str, id: &str, number: usize, body: Bytes) -> Result<String> {
+        let key = self.key(path);
         let output = self
             .client()
             .await
             .upload_part()
             .bucket(&self.config.bucket)
-            .key(key)
+            .key(&key)
             .upload_id(id)
             .part_number(part_number(number))
             .body(AwsStream::from(body))
@@ -295,7 +333,8 @@ impl Bucket for S3 {
             .ok_or_else(|| invalid_response("didn't return a part ETag"))
     }
 
-    async fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> Result<()> {
+    async fn complete_upload(&self, path: &str, id: &str, etags: &[String]) -> Result<()> {
+        let key = self.key(path);
         let parts = etags
             .iter()
             .enumerate()
@@ -310,7 +349,7 @@ impl Bucket for S3 {
             .await
             .complete_multipart_upload()
             .bucket(&self.config.bucket)
-            .key(key)
+            .key(&key)
             .upload_id(id)
             .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build())
             .send()
@@ -319,12 +358,13 @@ impl Bucket for S3 {
         Ok(())
     }
 
-    async fn abort_upload(&self, key: &str, id: &str) -> Result<()> {
+    async fn abort_upload(&self, path: &str, id: &str) -> Result<()> {
+        let key = self.key(path);
         self.client()
             .await
             .abort_multipart_upload()
             .bucket(&self.config.bucket)
-            .key(key)
+            .key(&key)
             .upload_id(id)
             .send()
             .await
@@ -348,4 +388,32 @@ fn content_type(key: &str) -> Option<String> {
 /// A part's number, which [`Bucket::write`] keeps within 10,000.
 fn part_number(number: usize) -> i32 {
     i32::try_from(number).expect("a multipart upload has at most 10,000 parts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rooted(root: &str) -> S3 {
+        S3::new(S3Disk::new("reports", "us-east-1").root(root))
+    }
+
+    #[test]
+    fn a_root_prefixes_every_key_and_a_listing_strips_it_back_off() {
+        let disk = rooted("/files/uploads/");
+        assert_eq!(disk.root(), "files/uploads");
+        assert_eq!(disk.key("reports/monthly.csv"), "files/uploads/reports/monthly.csv");
+        assert_eq!(disk.path("files/uploads/reports/monthly.csv"), "reports/monthly.csv");
+
+        // The root itself is listable, and a key outside it is left alone rather than mangled.
+        assert_eq!(disk.key(""), "files/uploads");
+        assert_eq!(disk.path("files/other.csv"), "files/other.csv");
+    }
+
+    #[test]
+    fn a_disk_without_a_root_is_the_bucket_root_as_before() {
+        let disk = rooted("");
+        assert_eq!(disk.key("reports/monthly.csv"), "reports/monthly.csv");
+        assert_eq!(disk.path("reports/monthly.csv"), "reports/monthly.csv");
+    }
 }

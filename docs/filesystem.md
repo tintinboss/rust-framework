@@ -159,6 +159,19 @@ filesystems.add_disk(
 );
 ```
 
+An S3 disk can sit under a prefix of its bucket, as Laravel's `root` does for an `s3` disk. Chain `root` and every path the disk stores, reads, lists or signs is relative to that prefix, while the paths your application uses stay prefix-free:
+
+```rust
+use laravel::config::filesystems::S3Disk;
+
+filesystems.add_disk(
+    "uploads",
+    S3Disk::new("acme-documents", "eu-west-1").root("files/uploads"),
+);
+```
+
+`disk.put("avatars/9.png", …)` then writes the object `files/uploads/avatars/9.png`, and `disk.files("")` lists what is under the prefix rather than the bucket. A disk without a root is the bucket's root, which is what an S3 disk has always been.
+
 <a name="read-through-disks"></a>
 ### Read-through disks
 

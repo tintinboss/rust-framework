@@ -210,6 +210,10 @@ pub struct S3Disk {
     pub credentials: Option<S3Credentials>,
     /// The base of the disk's public URLs, such as a CDN's URL, read from `AWS_URL`.
     pub public_url: Option<String>,
+    /// The key prefix inside the bucket that the disk's paths are relative to, as Laravel's `root`
+    /// on an `s3` disk. Empty means the bucket's root. Set in the disk's own configuration; there
+    /// is no environment variable for it, as Laravel has none.
+    pub root: String,
 }
 
 impl S3Disk {
@@ -248,7 +252,15 @@ impl S3Disk {
             path_style: false,
             credentials: None,
             public_url: None,
+            root: String::new(),
         }
+    }
+
+    /// Stores the disk's files under `root` in the bucket instead of at its root, as Laravel's
+    /// `root` does for an `s3` disk: `reports/monthly.csv` reads `root/reports/monthly.csv`.
+    pub fn root(mut self, root: impl Into<String>) -> Self {
+        self.root = root.into();
+        self
     }
 
     /// Sends requests to another S3-compatible endpoint, such as Cloudflare R2 or MinIO.
@@ -453,6 +465,16 @@ impl From<ReadThroughDisk> for DiskConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_s3_disk_has_no_root_until_it_is_given_one() {
+        let disk = S3Disk::new("acme", "us-east-1");
+        assert_eq!(disk.root, "");
+
+        let rooted = S3Disk::new("acme", "us-east-1").root("files/uploads");
+        assert_eq!(rooted.root, "files/uploads");
+        assert_eq!((rooted.bucket.as_str(), rooted.region.as_str()), ("acme", "us-east-1"));
+    }
 
     #[test]
     fn laravel_clouds_buckets_become_disks_and_choose_the_default() {

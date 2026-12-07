@@ -951,8 +951,9 @@ impl Store {
         match (self, other) {
             (Self::Local(a), Self::Local(b)) => a.same_root(b).await,
             #[cfg(feature = "s3")]
-            // Different endpoints and signing regions may still address the same bucket...
-            (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket),
+            // Different endpoints and signing regions may still address the same bucket, and two
+            // disks of one bucket are only the same backend when they share a root.
+            (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket && a.root() == b.root()),
             (Self::LaravelCloud(a), Self::LaravelCloud(b)) => {
                 Ok(a.config.bucket == b.config.bucket && a.config.endpoint == b.config.endpoint)
             }
